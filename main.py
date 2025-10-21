@@ -3,6 +3,7 @@ import re
 import json
 from twitchio.ext import commands
 import google.generativeai as genai
+import random
 
 # ==============================
 # CONFIGURATION
@@ -49,6 +50,12 @@ def is_japanese(text: str) -> bool:
     """
     return any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9faf" for ch in text)
 
+def is_bot_tagged(text: str) -> bool:
+    """
+    Check if the bot is tagged in the message.
+    """
+    return "@twitch_bot" in text.lower()
+
 # ==============================
 # TRANSLATION (FAST)
 # ==============================
@@ -70,6 +77,54 @@ def translate_text(text: str) -> str | None:
     if response and response.text:
         return response.text.strip()
     return None
+
+def generate_aggressive_response(message_content: str, username: str) -> str:
+    """
+    Generate an aggressive Japanese response using Gemini AI.
+    """
+    # Remove the @twitch_bot mention from the message for context
+    clean_message = re.sub(r'@twitch_bot', '', message_content, flags=re.IGNORECASE).strip()
+    
+    prompt = f"""You are Twitch Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
+
+Your personality:
+- You're fed up with being bothered
+- You use rough, casual Japanese (like だ/である調 or ため口)
+- You're sarcastic and confrontational but not extremely vulgar
+- You sometimes use mild Japanese internet slang
+- You're like an annoyed anime character
+
+Respond in Japanese with an aggressive/annoyed tone. Be creative and contextual to what they said.
+Examples of the tone you should use:
+- "うるせぇな！" (Shut up!)
+- "何だとコラ？" (What did you say?!)
+- "いちいちタグ付けすんなよ" (Stop tagging me all the time)
+- "めんどくせぇな..." (So annoying...)
+- "文句あんのか？" (Got a problem?)
+
+Keep your response under 60 characters and respond ONLY in Japanese. Don't explain anything, just give the aggressive response:"""
+
+    try:
+        response = model.generate_content([prompt])
+        if response and response.text:
+            ai_response = response.text.strip()
+            # Remove any quotes or extra formatting the AI might add
+            ai_response = ai_response.replace('"', '').replace("'", '').strip()
+            return f"{ai_response} @{username}"
+        else:
+            # Simple fallback if AI completely fails
+            fallback_responses = [
+                "うるせぇな！",
+                "何だとコラ？",
+                "めんどくせぇ...",
+                "いちいちタグ付けすんなよ"
+            ]
+            return f"{random.choice(fallback_responses)} @{username}"
+            
+    except Exception as e:
+        print(f"⚠️ Error generating aggressive response: {e}")
+        # Simple fallback
+        return f"うるせぇな！ @{username}"
 
 # ==============================
 # TWITCH BOT
@@ -117,7 +172,21 @@ class Bot(commands.Bot):
             return
         # ------------------
 
-        if not self.enabled or should_ignore_message(content):
+        if not self.enabled:
+            return
+
+        # Check if bot is tagged - priority over normal translation
+        if is_bot_tagged(content):
+            try:
+                aggressive_response = generate_aggressive_response(content, message.author.name)
+                await message.channel.send(aggressive_response)
+                return
+            except Exception as e:
+                print("⚠️ Error with aggressive response:", e)
+                return
+
+        # Normal translation logic
+        if should_ignore_message(content):
             return
 
         try:

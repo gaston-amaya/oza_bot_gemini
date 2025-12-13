@@ -30,6 +30,12 @@ TWITCH_CHANNEL = "your_channel"
 GEMINI_API_KEY = "REDACTED_GEMINI_API_KEY"
 CONTROLLED_USER = "your_admin_user"
 
+# Set of bot usernames (lowercase) to ignore
+BOT_IGNORE_LIST = {
+    "nightbot",
+    "streamelements",
+}
+
 # ==============================
 # INIT GEMINI
 # ==============================
@@ -40,9 +46,20 @@ model = genai.GenerativeModel("gemini-2.5-flash")
 # MESSAGE FILTERS
 # ==============================
 def should_ignore_message(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
+    # First, strip emotes from the text
+    stripped_of_emotes = strip_emotes(text)
+    
+    # If the string is empty after stripping emotes, it was an emote-only message
+    if not stripped_of_emotes:
         return True
+        
+    # Run the rest of the checks on the *emote-stripped* text
+    stripped = stripped_of_emotes
+
+    # Ignore very long messages (likely spam)
+    if len(stripped) > 200:
+        return True
+
     if len(stripped) == 1:
         return True
     if re.fullmatch(r"[^\w]+", stripped):
@@ -53,7 +70,17 @@ def should_ignore_message(text: str) -> bool:
 
 
 def strip_emotes(text: str) -> str:
-    return re.sub(r"\b[a-z]+[A-Z][a-zA-Z]*\b", "", text).strip()
+    emote_pattern = r"\b([a-z]+[A-Z][a-zA-Z]*|[A-Z][a-z]+[A-Z][a-zA-Z]*)\b"
+    return re.sub(emote_pattern, "", text).strip()
+
+
+def contains_link(text: str) -> bool:
+    """
+    Checks if the text contains anything that looks like a URL.
+    """
+    # Simple regex for http://, https://, or www.
+    url_pattern = re.compile(r'https?://\S+|www\.\S+')
+    return bool(url_pattern.search(text))
 
 
 def is_japanese(text: str) -> bool:
@@ -142,7 +169,7 @@ class Bot(commands.Bot):
         logging.info(f"✅ Logged in as {self.nick}, listening on #{TWITCH_CHANNEL}")
         channel = self.get_channel(TWITCH_CHANNEL)
         if channel:
-            await channel.send("Twitch Bot V3 powered by Gemini AI is online!")
+            await channel.send("")
 
     def has_permission(self, message):
         """
@@ -157,10 +184,16 @@ class Bot(commands.Bot):
     async def event_message(self, message):
         if message.echo or not message.content:
             return
+        
+        # Ignore messages from any bot in the ignore list
+        if message.author.name.lower() in BOT_IGNORE_LIST:
+            return
+
         logging.info(f"<{message.author.name}> {message.content}")
         content = message.content.strip()
 
-        # --- Commands ---
+        # --- Bot Control Commands ---
+        # These commands *must* be checked before the general "!" filter
         if content.lower() == "!damare" and self.has_permission(message):
             self.enabled = False
             await message.channel.send("(￣ヘ￣)")
@@ -185,7 +218,15 @@ class Bot(commands.Bot):
                 logging.error(f"⚠️ Aggressive response error: {e}")
                 return
 
-        # Normal translation logic
+        # Ignore messages that contain a link
+        if contains_link(content):
+            return
+            
+        # Ignore other bot commands
+        if content.startswith('!') or content.startswith('?'):
+            return
+
+        # Normal translation logic (now ignores emote-only and long spam messages)
         if should_ignore_message(content):
             return
 

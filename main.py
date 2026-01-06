@@ -7,7 +7,8 @@ import time
 import asyncio
 import logging
 
-from twitchio.ext import commands
+# ADDED: routines is required for the loop to work
+from twitchio.ext import commands, routines
 import google.generativeai as genai
 
 # ==============================
@@ -17,8 +18,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] %(levelname)s: %(message)s",
     handlers=[
-        logging.StreamHandler(sys.stdout),  # show logs live in console
-        logging.FileHandler("bot.log", mode="a", encoding="utf-8")  # save to file
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler("bot.log", mode="a", encoding="utf-8")
     ]
 )
 
@@ -30,6 +31,11 @@ TWITCH_CHANNEL = "your_channel"
 GEMINI_API_KEY = "REDACTED_GEMINI_API_KEY"
 CONTROLLED_USER = "your_admin_user"
 
+BOT_IGNORE_LIST = {
+    "nightbot",
+    "streamelements",
+}
+
 # ==============================
 # INIT GEMINI
 # ==============================
@@ -37,11 +43,18 @@ genai.configure(api_key=GEMINI_API_KEY)
 model = genai.GenerativeModel("gemini-2.5-flash")
 
 # ==============================
-# MESSAGE FILTERS
+# HELPER FUNCTIONS
 # ==============================
+def strip_emotes(text: str) -> str:
+    emote_pattern = r"\b([a-z]+[A-Z][a-zA-Z]*|[A-Z][a-z]+[A-Z][a-zA-Z]*)\b"
+    return re.sub(emote_pattern, "", text).strip()
+
 def should_ignore_message(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
+    stripped_of_emotes = strip_emotes(text)
+    if not stripped_of_emotes:
+        return True
+    stripped = stripped_of_emotes
+    if len(stripped) > 200:
         return True
     if len(stripped) == 1:
         return True
@@ -51,30 +64,60 @@ def should_ignore_message(text: str) -> bool:
         return True
     return False
 
+def generate_learning_content(text_input: str) -> str | None:
+    """
+    入力が日本語なら英語に翻訳し、英語ならその意味を教える。
+    出力のラベル（英語、意味、発音）も日本語にする。
+    """
+    prompt = f"""
+    Analyze the following input text: "{text_input}"
 
-def strip_emotes(text: str) -> str:
-    return re.sub(r"\b[a-z]+[A-Z][a-zA-Z]*\b", "", text).strip()
+    Your Goal: Help a Japanese speaker learn English.
 
+    Instructions:
+    1. If the input is Japanese (e.g., "今日は"), translate it to English first. That translation is the "Target English".
+    2. If the input is English (e.g., "Hello"), that input is the "Target English".
 
-def is_japanese(text: str) -> bool:
-    return any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9faf" for ch in text)
+    Output the result in this STRICT single-line format:
+    [英語: [Target English]] - [意味: [Japanese Translation]] - [発音: [Katakana pronunciation of the Target English]]
+    """
 
+    try:
+        response = model.generate_content([prompt])
+        if response and response.text:
+            return response.text.strip()
+    except Exception as e:
+        logging.error(f"⚠️ Learning content generation error: {e}")
+    return None
+
+def contains_link(text: str) -> bool:
+    url_pattern = re.compile(r'https?://\S+|www\.\S+')
+    return bool(url_pattern.search(text))
 
 def is_bot_tagged(text: str) -> bool:
     return "@twitch_bot" in text.lower()
 
-# ==============================
-# TRANSLATION
-# ==============================
 def translate_text(text: str) -> str | None:
     cleaned = strip_emotes(text)
     if not cleaned:
         return None
+    source_lang = None
+    try:
+        lang_prompt = f"Output ONLY the ISO 639-1 two-letter code (e.g., 'en', 'ja', 'zh') for the following text:\n{cleaned}"
+        lang_response = model.generate_content([lang_prompt])
+        source_lang = lang_response.text.strip().lower()
+    except Exception as e:
+        logging.error(f"⚠️ Language detection error: {e}")
+        source_lang = 'en' 
 
-    if is_japanese(cleaned):
-        prompt = f'Output ONLY the English translation of the following Japanese text:\n{cleaned}'
+    if source_lang == 'ja':
+        target_lang = 'English'
+    elif source_lang == 'en' or source_lang == 'zh':
+        target_lang = 'Casual Japanese'
     else:
-        prompt = f'Output ONLY the Casual Japanese translation of the following text:\n{cleaned}'
+        target_lang = 'English'
+
+    prompt = f'Output ONLY the {target_lang} translation of the following text:\n{cleaned}'
 
     try:
         response = model.generate_content([prompt])
@@ -85,12 +128,7 @@ def translate_text(text: str) -> str | None:
     return None
 
 def generate_aggressive_response(message_content: str, username: str) -> str:
-    """
-    Generate an aggressive Japanese response using Gemini AI.
-    """
-    # Remove the @twitch_bot mention from the message for context
     clean_message = re.sub(r'@twitch_bot', '', message_content, flags=re.IGNORECASE).strip()
-    
     prompt = f"""You are Twitch Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
 
 Your personality:
@@ -118,12 +156,7 @@ Keep your response under 60 characters and respond ONLY in Japanese. Don't expla
     except Exception as e:
         logging.error(f"⚠️ Error generating aggressive response: {e}")
 
-    fallback_responses = [
-        "うるせぇな！",
-        "何だとコラ？",
-        "めんどくせぇ...",
-        "いちいちタグ付けすんなよ"
-    ]
+    fallback_responses = ["うるせぇな！", "何だとコラ？", "めんどくせぇ...", "いちいちタグ付けすんなよ"]
     return f"{random.choice(fallback_responses)} @{username}"
 
 # ==============================
@@ -137,17 +170,24 @@ class Bot(commands.Bot):
             initial_channels=[TWITCH_CHANNEL],
         )
         self.enabled = True
+    
+        self.message_count_since_last_promo = 0
+        self.promo_interval_minutes = 2
+        self.last_promo_time = time.time() - (self.promo_interval_minutes * 60)
 
     async def event_ready(self):
         logging.info(f"✅ Logged in as {self.nick}, listening on #{TWITCH_CHANNEL}")
         channel = self.get_channel(TWITCH_CHANNEL)
         if channel:
             await channel.send("Twitch Bot V3 powered by Gemini AI is online!")
+            
+        # Start the routine loop
+        try:
+            self.promo_loop.start()
+        except Exception as e:
+            logging.error(f"Failed to start promo loop: {e}")
 
     def has_permission(self, message):
-        """
-        Determines if the user can issue control commands.
-        """
         return (
             message.author.name.lower() == CONTROLLED_USER.lower()
             or message.author.is_mod
@@ -157,46 +197,109 @@ class Bot(commands.Bot):
     async def event_message(self, message):
         if message.echo or not message.content:
             return
+            
+        if message.author.name.lower() == self.nick.lower():
+            return
+            
         logging.info(f"<{message.author.name}> {message.content}")
+        
+        if message.author.name.lower() in BOT_IGNORE_LIST:
+            return
+            
+        if not message.content.startswith('!') and not should_ignore_message(message.content):
+            self.message_count_since_last_promo += 1
+
         content = message.content.strip()
 
-        # --- Commands ---
         if content.lower() == "!damare" and self.has_permission(message):
             self.enabled = False
+            logging.info("[DEBUG] Control: Bot Disabled (!damare)")
             await message.channel.send("(￣ヘ￣)")
             return
 
         if content.lower() == "!bot" and self.has_permission(message):
             self.enabled = True
+            logging.info("[DEBUG] Control: Bot Enabled (!bot)")
             await message.channel.send("Twitch Bot V3 powered by Gemini AI is online!")
             return
-        # ------------------
 
         if not self.enabled:
             return
 
-        # Check if bot is tagged - priority over normal translation
         if is_bot_tagged(content):
             try:
                 aggressive_response = generate_aggressive_response(content, message.author.name)
                 await message.channel.send(aggressive_response)
                 return
             except Exception as e:
-                logging.error(f"⚠️ Aggressive response error: {e}")
+                logging.error(f"Aggressive response error: {e}")
                 return
 
-        # Normal translation logic
-        if should_ignore_message(content):
+        if contains_link(content):
+            return
+            
+        if not content.startswith('!') and not content.startswith('?'):
+            if should_ignore_message(content):
+                return
+            try:
+                translated = translate_text(content)
+                if translated:
+                    formatted = f"{translated} [{message.author.name}]"
+                    await message.channel.send(formatted)
+            except Exception as e:
+                logging.error(f"Translation send error: {e}")
+
+        await self.handle_commands(message)
+        
+    @commands.command(name='links')
+    async def links_command(self, ctx):
+        await self.post_promotion_message(ctx.channel)
+
+    async def post_promotion_message(self, channel):
+        japanese_message = (
+            "小沢くいんの最新情報はこちら！👑 "
+            "フォローとチャンネル登録をお願いします！ "
+            f"YouTube: https://www.youtube.com/@YourChannel | "
+            f"TikTok: https://www.tiktok.com/@YourChannel | "
+            f"X: https://x.com/YourChannel"
+        )
+        await channel.send(japanese_message)
+        self.message_count_since_last_promo = 0
+        self.last_promo_time = time.time()
+        logging.info("✅ Posted channel promotion message.")
+
+    # CHANGED: Use routines.routine instead of commands.loop
+    @routines.routine(minutes=1)
+    async def promo_loop(self):
+        if not self.enabled:
             return
 
-        try:
-            translated = translate_text(content)
-            if translated:
-                # Only show translation + user
-                formatted = f"{translated} [{message.author.name}]"
-                await message.channel.send(formatted)
-        except Exception as e:
-            logging.error(f"⚠️ Translation send error: {e}")
+        channel = self.get_channel(TWITCH_CHANNEL)
+        if not channel:
+            return
+
+        time_elapsed = time.time() - self.last_promo_time
+        required_time = self.promo_interval_minutes * 60
+        required_chats = 3
+
+        if time_elapsed >= required_time and self.message_count_since_last_promo >= required_chats:
+            await self.post_promotion_message(channel)
+
+    @commands.command(name='e')
+    async def learn_english_command(self, ctx: commands.Context):
+        if not self.enabled:
+            return
+        command_prefix = f'{ctx.prefix}{ctx.command.name}'
+        text_to_learn = ctx.message.content[len(command_prefix):].strip()
+        if not text_to_learn:
+            await ctx.send(f"@{ctx.author.name} !e [学習したい英語]")
+            return
+        logging.info(f"Triggered !e with text: '{text_to_learn}'")
+        learning_material = generate_learning_content(text_to_learn)
+        if learning_material:
+            await ctx.send(learning_material)
+        else:
+            await ctx.send(f"@{ctx.author.name} 教材の生成に失敗した。")
 
 # ==============================
 # STARTUP

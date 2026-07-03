@@ -7,7 +7,7 @@ import time
 import asyncio
 import logging
 
-# ADDED: routines is required for the loop to work
+
 from twitchio.ext import commands, routines
 import google.generativeai as genai
 
@@ -34,7 +34,10 @@ CONTROLLED_USER = "your_admin_user"
 BOT_IGNORE_LIST = {
     "nightbot",
     "streamelements",
+    "ignored_bot",
 }
+
+LATEST_VIDEO_URL = "https://youtu.be/EXAMPLE"
 
 # ==============================
 # INIT GEMINI
@@ -102,7 +105,6 @@ def translate_text(text: str) -> str | None:
     if not cleaned:
         return None
 
-    # We combine logic into one prompt to save time and API tokens
     prompt = f"""
     You are a professional translator. Follow these rules strictly:
     1. If the text is in Japanese, translate it to **English**.
@@ -124,8 +126,8 @@ def translate_text(text: str) -> str | None:
     return None
 
 def generate_aggressive_response(message_content: str, username: str) -> str:
-    clean_message = re.sub(r'@twitch_bot', '', message_content, flags=re.IGNORECASE).strip()
-    prompt = f"""You are Twitch Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
+    clean_message = re.sub(r'@your_bot_username', '', message_content, flags=re.IGNORECASE).strip()
+    prompt = f"""You are your_bot_username Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
 
 Your personality:
 - You're fed up with being bothered
@@ -166,16 +168,18 @@ class Bot(commands.Bot):
             initial_channels=[TWITCH_CHANNEL],
         )
         self.enabled = True
-    
+        
         self.message_count_since_last_promo = 0
         self.promo_interval_minutes = 2
         self.last_promo_time = time.time() - (self.promo_interval_minutes * 60)
+        # ADDED: This keeps track of which message to send (True = General, False = Video)
+        self.promo_toggle = True
 
     async def event_ready(self):
         logging.info(f"✅ Logged in as {self.nick}, listening on #{TWITCH_CHANNEL}")
         channel = self.get_channel(TWITCH_CHANNEL)
         if channel:
-            await channel.send("Twitch Bot V3 powered by Gemini AI is online!")
+            await channel.send("")
             
         # Start the routine loop
         try:
@@ -207,7 +211,7 @@ class Bot(commands.Bot):
 
         content = message.content.strip()
 
-        if content.lower() == "!damare" and self.has_permission(message):
+        if content.lower() == "!off" and self.has_permission(message):
             self.enabled = False
             logging.info("[DEBUG] Control: Bot Disabled (!damare)")
             await message.channel.send("(￣ヘ￣)")
@@ -216,7 +220,7 @@ class Bot(commands.Bot):
         if content.lower() == "!bot" and self.has_permission(message):
             self.enabled = True
             logging.info("[DEBUG] Control: Bot Enabled (!bot)")
-            await message.channel.send("Twitch Bot V3 powered by Gemini AI is online!")
+            await message.channel.send("")
             return
 
         if not self.enabled:
@@ -252,20 +256,35 @@ class Bot(commands.Bot):
         await self.post_promotion_message(ctx.channel)
 
     async def post_promotion_message(self, channel):
-        japanese_message = (
-            "小沢くいんの最新情報はこちら！👑 "
-            "フォローとチャンネル登録をお願いします！ "
-            f"YouTube: https://www.youtube.com/@YourChannel | "
-            f"TikTok: https://www.tiktok.com/@YourChannel | "
-            f"X: https://x.com/YourChannel"
-        )
-        await channel.send(japanese_message)
+        # CHECK: Which message should we send?
+        if self.promo_toggle:
+            # --- Message A: General Socials ---
+            message = (
+                "小沢くいんの最新情報はこちら！👑 "
+                "フォローとチャンネル登録をお願いします！ "
+                f"YouTube: https://www.youtube.com/@YourChannel | "
+                f"TikTok: https://www.tiktok.com/@YourChannel | "
+                f"X: https://x.com/YourChannel"
+            )
+        else:
+            # --- Message B: Specific Latest Video ---
+            message = (
+                "16万円で絵を買いました👇"
+                f"{LATEST_VIDEO_URL}"
+            )
+
+        await channel.send(message)
+        
+        # LOGIC: Flip the toggle for the next time (True becomes False, False becomes True)
+        self.promo_toggle = not self.promo_toggle
+        
+        # RESET counters
         self.message_count_since_last_promo = 0
         self.last_promo_time = time.time()
-        logging.info("✅ Posted channel promotion message.")
+        logging.info(f"✅ Posted promotion message (General: {not self.promo_toggle})")
 
     # CHANGED: Use routines.routine instead of commands.loop
-    @routines.routine(minutes=30)
+    @routines.routine(minutes=20)
     async def promo_loop(self):
         if not self.enabled:
             return
@@ -303,7 +322,7 @@ class Bot(commands.Bot):
 if __name__ == "__main__":
     while True:
         try:
-            logging.info("🚀 Starting Twitch Bot...")
+            logging.info("🚀 Starting your_bot_username Bot...")
             Bot().run()
         except Exception as e:
             logging.error(f"Bot crashed with error: {e}")

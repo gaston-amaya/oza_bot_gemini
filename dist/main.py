@@ -6,10 +6,10 @@ import sys
 import time
 import asyncio
 import logging
-
+import langid
 
 from twitchio.ext import commands, routines
-import google.generativeai as genai
+from openai import AsyncOpenAI
 
 # ==============================
 # LOGGING SETUP
@@ -28,7 +28,6 @@ logging.basicConfig(
 # ==============================
 TWITCH_TOKEN = "REDACTED_TWITCH_TOKEN"
 TWITCH_CHANNEL = "your_channel"
-GEMINI_API_KEY = "REDACTED_GEMINI_API_KEY"
 CONTROLLED_USER = "your_admin_user"
 
 BOT_IGNORE_LIST = {
@@ -37,17 +36,40 @@ BOT_IGNORE_LIST = {
     "ignored_bot",
 }
 
-LATEST_VIDEO_URL = "https://youtu.be/EXAMPLE"
+LATEST_VIDEO_URL = "https://www.youtube.com/watch?v=EXAMPLE"
 
 # ==============================
-# INIT GEMINI
+# INIT LOCAL LLM (LLaMA via Ollama/LM Studio)
 # ==============================
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel("gemini-2.5-flash")
+client = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="local-model")
+LOCAL_MODEL = "qwen2.5:7b" 
 
 # ==============================
 # HELPER FUNCTIONS
 # ==============================
+def is_japanese(text: str) -> bool:
+    # 1. The Kana Check (Instant & 100% Accurate for most Japanese)
+    # If it has Hiragana or Katakana, it is definitely Japanese.
+    if re.search(r'[\u3040-\u309F\u30A0-\u30FF]', text):
+        return True
+        
+    # 2. The Pure-Kanji Twitch Dictionary 
+    # Catches short slang that langid misclassifies as Chinese.
+    pure_kanji_words = [
+        "今日", "明日", "昨日", "了解", "最高", "最低", 
+        "草", "神", "天才", "本当", "嘘", "配信", 
+        "無理", "完璧", "感謝", "復活", "終了", "初見",
+        "意味", "正解", "大草原", "爆笑", "笑", "日本語", 
+        "草草"
+    ]
+    if any(word in text for word in pure_kanji_words):
+        return True
+        
+    # 3. The langid Fallback
+    # Handles English, Spanish, long Chinese sentences, and weird edge cases.
+    lang, confidence = langid.classify(text)
+    return lang == 'ja'
+    
 def strip_emotes(text: str) -> str:
     emote_pattern = r"\b([a-z]+[A-Z][a-zA-Z]*|[A-Z][a-z]+[A-Z][a-zA-Z]*)\b"
     return re.sub(emote_pattern, "", text).strip()
@@ -67,7 +89,8 @@ def should_ignore_message(text: str) -> bool:
         return True
     return False
 
-def generate_learning_content(text_input: str) -> str | None:
+# FIXED: Changed to async def and added await
+async def generate_learning_content(text_input: str) -> str | None:
     """
     入力が日本語なら英語に翻訳し、英語ならその意味を教える。
     出力のラベル（英語、意味、発音）も日本語にする。
@@ -86,9 +109,12 @@ def generate_learning_content(text_input: str) -> str | None:
     """
 
     try:
-        response = model.generate_content([prompt])
-        if response and response.text:
-            return response.text.strip()
+        response = await client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3 
+        )
+        return response.choices[0].message.content.strip()
     except Exception as e:
         logging.error(f"⚠️ Learning content generation error: {e}")
     return None
@@ -100,32 +126,83 @@ def contains_link(text: str) -> bool:
 def is_bot_tagged(text: str) -> bool:
     return "@twitch_bot" in text.lower()
 
-def translate_text(text: str) -> str | None:
+# FIXED: Changed to async def and added await
+async def translate_text(text: str) -> str | None:
     cleaned = strip_emotes(text)
     if not cleaned:
         return None
 
-    prompt = f"""
-    You are a professional translator. Follow these rules strictly:
-    1. If the text is in Japanese, translate it to **English**.
-    2. If the text is in ANY other language (English, Spanish, etc.), translate it to **Casual Japanese**.
-    
-    Output ONLY the translation. Do not include explanations or the source language name.
-    
-    Text to translate:
-    {cleaned}
-    """
+    # Python (via langid) decides the language, NOT the local LLM
+    if is_japanese(cleaned):
+        system_prompt = (
+           """
+You are an expert Japanese → English translator specializing in:
+
+- Japanese internet slang
+- Twitch chat
+- Discord
+- Twitter/X
+- TikTok comments
+- VTubers
+- Anime and gaming communities
+- Dead by Daylight terminology
+
+Rules:
+- Translate into natural, casual English.
+- Translate naturally, not literally.
+- Interpret internet slang before interpreting grammar.
+- Preserve the original tone (joking, sarcastic, excited, etc.).
+- Preserve repeated expressions like www when appropriate (e.g. "lol", "lmao").
+- If a phrase has multiple meanings, choose the interpretation most likely in an online conversation.
+- Never explain.
+- Never add notes.
+- Output ONLY the English translation.
+"""
+        )
+    else:
+        system_prompt = (
+            """
+You are an expert translator translating any language into Japanese.
+
+You specialize in:
+- Japanese internet slang
+- Twitch chat
+- Discord
+- Twitter/X
+- TikTok comments
+- VTubers
+- Anime and gaming communities
+- Dead by Daylight terminology
+
+Rules:
+- Assume the text is an informal online conversation unless it clearly appears to be formal writing.
+- Translate into natural, casual Japanese.
+- Use wording that a native Japanese speaker would naturally type online.
+- Use common Japanese internet slang when appropriate.
+- Preserve the original tone (joking, sarcastic, excited, etc.).
+- Never explain.
+- Never add notes.
+- Output ONLY the Japanese translation.
+"""
+        )
 
     try:
-        response = model.generate_content([prompt])
-        if response and response.text:
-            return response.text.strip()
+        response = await client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": cleaned}
+            ],
+            temperature=0
+        )
+        return response.choices[0].message.content.strip()
     except Exception as e:
         logging.error(f"⚠️ Translation error: {e}")
     
     return None
 
-def generate_aggressive_response(message_content: str, username: str) -> str:
+# FIXED: Changed to async def and added await
+async def generate_aggressive_response(message_content: str, username: str) -> str:
     clean_message = re.sub(r'@your_bot_username', '', message_content, flags=re.IGNORECASE).strip()
     prompt = f"""You are your_bot_username Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
 
@@ -147,15 +224,43 @@ Examples of the tone you should use:
 Keep your response under 60 characters and respond ONLY in Japanese. Don't explain anything, just give the aggressive response:"""
 
     try:
-        response = model.generate_content([prompt])
-        if response and response.text:
-            ai_response = response.text.strip().replace('"', "").replace("'", "").strip()
-            return f"{ai_response} @{username}"
+        response = await client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.8 
+        )
+        ai_response = response.choices[0].message.content.strip().replace('"', "").replace("'", "").strip()
+        return f"{ai_response} @{username}"
     except Exception as e:
         logging.error(f"⚠️ Error generating aggressive response: {e}")
 
     fallback_responses = ["うるせぇな！", "何だとコラ？", "めんどくせぇ...", "いちいちタグ付けすんなよ"]
     return f"{random.choice(fallback_responses)} @{username}"
+
+
+async def answer_question(question: str) -> str | None:
+    prompt = f"""
+    You are a helpful and concise assistant for a Twitch chat.
+    A user asked the following question: "{question}"
+    
+    Rules for your response:
+    1. Answer ONLY in Japanese.
+    2. Keep the answer very short (under 100 characters) so it fits well in Twitch chat.
+    3. Keep the tone friendly and easy to understand.
+    4. Format your response as a single continuous line.
+    """
+    try:
+        response = await client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.7 
+        )
+        ai_text = response.choices[0].message.content.strip()
+        clean_text = ai_text.replace('\n', ' ').replace('\r', ' ')
+        return clean_text
+    except Exception as e:
+        logging.error(f"⚠️ Question answering error: {e}")
+    return None
 
 # ==============================
 # TWITCH BOT CLASS
@@ -172,7 +277,6 @@ class Bot(commands.Bot):
         self.message_count_since_last_promo = 0
         self.promo_interval_minutes = 2
         self.last_promo_time = time.time() - (self.promo_interval_minutes * 60)
-        # ADDED: This keeps track of which message to send (True = General, False = Video)
         self.promo_toggle = True
 
     async def event_ready(self):
@@ -181,7 +285,6 @@ class Bot(commands.Bot):
         if channel:
             await channel.send("")
             
-        # Start the routine loop
         try:
             self.promo_loop.start()
         except Exception as e:
@@ -228,7 +331,8 @@ class Bot(commands.Bot):
 
         if is_bot_tagged(content):
             try:
-                aggressive_response = generate_aggressive_response(content, message.author.name)
+                # FIXED: Added await
+                aggressive_response = await generate_aggressive_response(content, message.author.name)
                 await message.channel.send(aggressive_response)
                 return
             except Exception as e:
@@ -242,7 +346,8 @@ class Bot(commands.Bot):
             if should_ignore_message(content):
                 return
             try:
-                translated = translate_text(content)
+                # FIXED: Added await
+                translated = await translate_text(content)
                 if translated:
                     formatted = f"{translated} [{message.author.name}]"
                     await message.channel.send(formatted)
@@ -256,9 +361,7 @@ class Bot(commands.Bot):
         await self.post_promotion_message(ctx.channel)
 
     async def post_promotion_message(self, channel):
-        # CHECK: Which message should we send?
         if self.promo_toggle:
-            # --- Message A: General Socials ---
             message = (
                 "小沢くいんの最新情報はこちら！👑 "
                 "フォローとチャンネル登録をお願いします！ "
@@ -267,7 +370,6 @@ class Bot(commands.Bot):
                 f"X: https://x.com/YourChannel"
             )
         else:
-            # --- Message B: Specific Latest Video ---
             message = (
                 "16万円で絵を買いました👇"
                 f"{LATEST_VIDEO_URL}"
@@ -275,16 +377,12 @@ class Bot(commands.Bot):
 
         await channel.send(message)
         
-        # LOGIC: Flip the toggle for the next time (True becomes False, False becomes True)
         self.promo_toggle = not self.promo_toggle
-        
-        # RESET counters
         self.message_count_since_last_promo = 0
         self.last_promo_time = time.time()
         logging.info(f"✅ Posted promotion message (General: {not self.promo_toggle})")
 
-    # CHANGED: Use routines.routine instead of commands.loop
-    @routines.routine(minutes=20)
+    @routines.routine(minutes=15)
     async def promo_loop(self):
         if not self.enabled:
             return
@@ -310,11 +408,34 @@ class Bot(commands.Bot):
             await ctx.send(f"@{ctx.author.name} !e [学習したい英語]")
             return
         logging.info(f"Triggered !e with text: '{text_to_learn}'")
-        learning_material = generate_learning_content(text_to_learn)
+        
+        # FIXED: Added await
+        learning_material = await generate_learning_content(text_to_learn)
         if learning_material:
             await ctx.send(learning_material)
         else:
             await ctx.send(f"@{ctx.author.name} 教材の生成に失敗した。")
+            
+    @commands.command(name='q')
+    async def question_command(self, ctx: commands.Context):
+        if not self.enabled:
+            return
+            
+        command_prefix = f'{ctx.prefix}{ctx.command.name}'
+        question = ctx.message.content[len(command_prefix):].strip()
+        
+        if not question:
+            await ctx.send(f"@{ctx.author.name} !q [質問]")
+            return
+            
+        logging.info(f"Triggered !q with text: '{question}'")
+        
+        answer = await answer_question(question)
+        if answer:
+            logging.info(f"Bot answering: '{answer}'") 
+            await ctx.send(f"@{ctx.author.name} {answer}")
+        else:
+            await ctx.send(f"@{ctx.author.name} エラーが発生しました。")
 
 # ==============================
 # STARTUP

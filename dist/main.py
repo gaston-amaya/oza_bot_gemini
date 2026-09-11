@@ -36,25 +36,29 @@ BOT_IGNORE_LIST = {
     "ignored_bot",
 }
 
-LATEST_VIDEO_URL = "https://www.youtube.com/watch?v=EXAMPLE"
+LATEST_VIDEO_URL = "https://youtu.be/EXAMPLE"
 
 # ==============================
 # INIT LOCAL LLM (LLaMA via Ollama/LM Studio)
 # ==============================
-client = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="local-model")
-LOCAL_MODEL = "qwen2.5:7b" 
-
+client = AsyncOpenAI(
+    base_url="https://ollama.com/v1", 
+    api_key="REDACTED_API_KEY"
+)
+LOCAL_MODEL = "gemma4:31b"
+# api_key_sk_acc=REDACTED_API_KEY
+# api_key_dev_acc=REDACTED_API_KEY
+# api_key_345_acc=REDACTED_API_KEY
 # ==============================
 # HELPER FUNCTIONS
 # ==============================
 def is_japanese(text: str) -> bool:
+    # Test comment
     # 1. The Kana Check (Instant & 100% Accurate for most Japanese)
-    # If it has Hiragana or Katakana, it is definitely Japanese.
     if re.search(r'[\u3040-\u309F\u30A0-\u30FF]', text):
         return True
         
     # 2. The Pure-Kanji Twitch Dictionary 
-    # Catches short slang that langid misclassifies as Chinese.
     pure_kanji_words = [
         "今日", "明日", "昨日", "了解", "最高", "最低", 
         "草", "神", "天才", "本当", "嘘", "配信", 
@@ -64,9 +68,18 @@ def is_japanese(text: str) -> bool:
     ]
     if any(word in text for word in pure_kanji_words):
         return True
+
+    # 3. The Chinese Grammar Filter (Fixes the "難攻不落" issue)
+    chinese_grammar_markers = ["我", "你", "他", "她", "们", "是", "了", "吗", "呢", "这", "那", "谁", "很", "和", "说"]
+    
+    is_pure_kanji = bool(re.fullmatch(r'[\u4E00-\u9FFF\s]+', text))
+    
+    if is_pure_kanji:
+        if any(marker in text for marker in chinese_grammar_markers):
+            return False
+        return True
         
-    # 3. The langid Fallback
-    # Handles English, Spanish, long Chinese sentences, and weird edge cases.
+    # 4. The langid Fallback
     lang, confidence = langid.classify(text)
     return lang == 'ja'
     
@@ -89,7 +102,6 @@ def should_ignore_message(text: str) -> bool:
         return True
     return False
 
-# FIXED: Changed to async def and added await
 async def generate_learning_content(text_input: str) -> str | None:
     """
     入力が日本語なら英語に翻訳し、英語ならその意味を教える。
@@ -124,9 +136,8 @@ def contains_link(text: str) -> bool:
     return bool(url_pattern.search(text))
 
 def is_bot_tagged(text: str) -> bool:
-    return "@twitch_bot" in text.lower()
+    return "@your_bot_username" in text.lower()
 
-# FIXED: Changed to async def and added await
 async def translate_text(text: str) -> str | None:
     cleaned = strip_emotes(text)
     if not cleaned:
@@ -201,7 +212,6 @@ Rules:
     
     return None
 
-# FIXED: Changed to async def and added await
 async def generate_aggressive_response(message_content: str, username: str) -> str:
     clean_message = re.sub(r'@your_bot_username', '', message_content, flags=re.IGNORECASE).strip()
     prompt = f"""You are your_bot_username Bot, a sassy and aggressive Japanese Twitch chat bot who gets annoyed when tagged. Someone just tagged you and said: "{clean_message}"
@@ -236,7 +246,6 @@ Keep your response under 60 characters and respond ONLY in Japanese. Don't expla
 
     fallback_responses = ["うるせぇな！", "何だとコラ？", "めんどくせぇ...", "いちいちタグ付けすんなよ"]
     return f"{random.choice(fallback_responses)} @{username}"
-
 
 async def answer_question(question: str) -> str | None:
     prompt = f"""
@@ -309,6 +318,9 @@ class Bot(commands.Bot):
         if message.author.name.lower() in BOT_IGNORE_LIST:
             return
             
+        # Commands are checked immediately so they never queue up
+        await self.handle_commands(message)
+            
         if not message.content.startswith('!') and not should_ignore_message(message.content):
             self.message_count_since_last_promo += 1
 
@@ -330,14 +342,9 @@ class Bot(commands.Bot):
             return
 
         if is_bot_tagged(content):
-            try:
-                # FIXED: Added await
-                aggressive_response = await generate_aggressive_response(content, message.author.name)
-                await message.channel.send(aggressive_response)
-                return
-            except Exception as e:
-                logging.error(f"Aggressive response error: {e}")
-                return
+            # Run aggressive response in the background
+            asyncio.create_task(self.process_background_aggressive(content, message))
+            return
 
         if contains_link(content):
             return
@@ -345,17 +352,31 @@ class Bot(commands.Bot):
         if not content.startswith('!') and not content.startswith('?'):
             if should_ignore_message(content):
                 return
-            try:
-                # FIXED: Added await
-                translated = await translate_text(content)
-                if translated:
-                    formatted = f"{translated} [{message.author.name}]"
-                    await message.channel.send(formatted)
-            except Exception as e:
-                logging.error(f"Translation send error: {e}")
+            # Run translation in the background
+            asyncio.create_task(self.process_background_translation(content, message))
 
-        await self.handle_commands(message)
-        
+    # ==============================
+    # ASYNC BACKGROUND WORKERS
+    # ==============================
+    async def process_background_translation(self, content, message):
+        try:
+            translated = await translate_text(content)
+            if translated:
+                formatted = f"{translated} [{message.author.name}]"
+                await message.channel.send(formatted)
+        except Exception as e:
+            logging.error(f"Background translation handling error: {e}")
+
+    async def process_background_aggressive(self, content, message):
+        try:
+            aggressive_response = await generate_aggressive_response(content, message.author.name)
+            await message.channel.send(aggressive_response)
+        except Exception as e:
+            logging.error(f"Background aggressive handling error: {e}")
+
+    # ==============================
+    # COMMANDS
+    # ==============================
     @commands.command(name='links')
     async def links_command(self, ctx):
         await self.post_promotion_message(ctx.channel)
@@ -371,7 +392,7 @@ class Bot(commands.Bot):
             )
         else:
             message = (
-                "16万円で絵を買いました👇"
+                "【購入品紹介】大人になってからのたまごっち沼がヤバい👇"
                 f"{LATEST_VIDEO_URL}"
             )
 
@@ -409,7 +430,6 @@ class Bot(commands.Bot):
             return
         logging.info(f"Triggered !e with text: '{text_to_learn}'")
         
-        # FIXED: Added await
         learning_material = await generate_learning_content(text_to_learn)
         if learning_material:
             await ctx.send(learning_material)

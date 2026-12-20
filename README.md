@@ -2,6 +2,8 @@
 
 A Twitch bot that translates chat messages between Japanese and other languages, handles a few chat commands, and serves a small local status dashboard.
 
+![Twitch chat translation example](assets/chat-example.png)
+
 ## What it does
 
 - Translates chat messages (JP ↔ other languages), with a foreign-only mode (`!save` / `!foreign`) that filters Japanese locally so it skips unnecessary API calls.

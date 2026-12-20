@@ -3,6 +3,7 @@
 !.gitignore
 !README.md
 !.env.example
+!assets/
 !dist/
 
 # Ignore secrets, runtime data, databases, logs, and binaries

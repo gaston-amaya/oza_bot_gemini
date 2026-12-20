@@ -1,0 +1,23 @@
+# Ignore everything at root except public files and dist/
+/*
+!.gitignore
+!README.md
+!.env.example
+!dist/
+
+# Ignore secrets, runtime data, databases, logs, and binaries
+.env
+**/.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+*.exe
+*.bat
+*.spec
+__pycache__/
+*.py[cod]
+dist/update_db.py
